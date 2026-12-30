@@ -18,6 +18,27 @@ Beyond the vendor tool it can:
 - switch profiles with **wheel-click + DPI+**
 - store several long macros at once (the vendor tool overlaps them)
 
+## Changes in this fork
+
+- **Auto click** as a button action: left, right or middle click, 10-5000 ms, while
+  held, on/off with one press, or a fixed count (`autoclick:left:60:hold`,
+  `autoclick:left:100:toggle`). It is stored on the mouse. The on/off mode uses the
+  firmware's "until any key" macro mode, which can stop in the middle of a click and
+  leave the button held down until the next normal click; "while held" does not.
+  Use 60 ms or more: libinput merges faster clicks as switch bounce, which also
+  affects the factory fire key (`fire:16:2`).
+- Interface in Portuguese when the desktop is (`SM809_LANG=en` or `pt` overrides it).
+- Import of `.psf` profiles from the vendor's Windows app, macros included
+  (`sm809 import default0.psf`, or Profile → Import from Windows). They are in
+  `%APPDATA%\GamingMouseData*\config`. The mouse itself can't be read back.
+- After applying, DPI stage, polling rate and lighting are read back and resent if the
+  mouse dropped them.
+- A warning before the first write, because the mouse's settings can't be read back.
+- The menu entry and autostart work when running from the source folder.
+
+Run it from source: `python3 -m sm809 gui` (Arch: `sudo pacman -S python-pyqt6`).
+The AppImage linked below is the original project's and does not have these changes.
+
 ## AppImage (GUI)
 
 Download `SM809-x86_64.AppImage` from the

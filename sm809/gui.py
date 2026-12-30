@@ -11,18 +11,19 @@ import threading
 import time
 from importlib import resources
 
-from PyQt6.QtCore import QObject, Qt, QTimer
+from PyQt6.QtCore import QLibraryInfo, QObject, QPointF, QRectF, Qt, QTimer, QTranslator
 from PyQt6.QtCore import pyqtSignal as Signal
-from PyQt6.QtGui import QColor, QFontDatabase, QIcon, QKeyEvent, QPixmap
+from PyQt6.QtGui import QColor, QFontDatabase, QIcon, QKeyEvent, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QColorDialog, QComboBox, QFormLayout, QGridLayout, QGroupBox,
+    QApplication, QCheckBox, QColorDialog, QComboBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
     QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QStackedWidget, QTabWidget,
     QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import daemon, hidraw, profile
+from . import apply, daemon, hidraw, profile, psf
 from . import protocol as p
+from .i18n import LANG, label, tr
 
 APP_NAME = "SM809 Pro"
 
@@ -76,9 +77,9 @@ class KeyRecorder(QPushButton):
     recorded = Signal(str)
 
     def __init__(self):
-        super().__init__("Record keys…")
+        super().__init__(tr("Record keys…"))
         self.setCheckable(True)
-        self.toggled.connect(lambda on: self.setText("Press keys… (Esc cancels)" if on else "Record keys…"))
+        self.toggled.connect(lambda on: self.setText(tr("Press keys… (Esc cancels)") if on else tr("Record keys…")))
         self.toggled.connect(lambda on: self.grabKeyboard() if on else self.releaseKeyboard())
 
     def keyPressEvent(self, ev: QKeyEvent):
@@ -104,13 +105,13 @@ class MacroRecorder(QPushButton):
     step = Signal(str)
 
     def __init__(self):
-        super().__init__("● Record")
+        super().__init__(tr("● Record"))
         self.setCheckable(True)
         self.last = None
         self.toggled.connect(self._toggle)
 
     def _toggle(self, on: bool):
-        self.setText("■ Stop recording" if on else "● Record")
+        self.setText(tr("■ Stop recording") if on else tr("● Record"))
         self.last = None
         self.grabKeyboard() if on else self.releaseKeyboard()
 
@@ -135,6 +136,16 @@ class MacroRecorder(QPushButton):
         self._record(ev, "up")
 
 
+def fill(combo: QComboBox, values):
+    """Show translated labels, keep the sm809 name as item data."""
+    for v in values:
+        combo.addItem(label(v), v)
+
+
+def pick(combo: QComboBox, value: str):
+    combo.setCurrentIndex(max(combo.findData(value), 0))
+
+
 class ColorButton(QPushButton):
     changed = Signal(str)
 
@@ -157,8 +168,9 @@ class ColorButton(QPushButton):
 
 # ---------------------------------------------------------------- action editor
 
-TYPES = ["Mouse button", "Key / combo", "Shortcut", "System & media", "Type text", "Macro",
-         "DPI", "Fire", "Special", "Advanced"]
+TYPES = [tr("Mouse button"), tr("Key / combo"), tr("Shortcut"), tr("System & media"), tr("Type text"), tr("Macro"),
+         tr("DPI"), tr("Auto click"), tr("Special"), tr("Advanced")]
+TYPE_CLICK = 7
 SPECIAL = ["disable", "lighting-toggle"]
 DPI_ACTIONS = ["dpi-cycle", "dpi-up", "dpi-down", "dpi-lock"]
 
@@ -177,7 +189,7 @@ def classify(action: str) -> int:
         return 3
     if a in DPI_ACTIONS or a.startswith("dpi-lock:"):
         return 6
-    if a.startswith("fire:") or a == "triple-fire":
+    if a.startswith(("fire:", "autoclick:")) or a == "triple-fire":
         return 7
     if a in SPECIAL:
         return 8
@@ -186,6 +198,19 @@ def classify(action: str) -> int:
         return 1
     except p.ProtocolError:
         return 9
+
+
+def describe(action: str) -> str:
+    """Readable form of an action for the button list."""
+    t = classify(action)
+    if t == TYPE_CLICK:
+        try:
+            button, ms, mode = p.parse_autoclick(action)
+        except p.ProtocolError:
+            return action
+        how = {"hold": tr("while held"), "toggle": tr("on/off")}.get(mode, f"{mode}×")
+        return tr("auto click: {button}, {ms} ms, {how}").format(button=label(button), ms=ms, how=how)
+    return action if t in (1, 4, 5, 9) else label(action.strip().lower())
 
 
 class ActionEditor(QWidget):
@@ -202,36 +227,35 @@ class ActionEditor(QWidget):
         lay.addWidget(self.stack)
 
         self.mouse = QComboBox()
-        self.mouse.addItems(list(p.MOUSE_MASK))
+        fill(self.mouse, p.MOUSE_MASK)
         self.stack.addWidget(self.mouse)
 
         w = QWidget()
         kl = QVBoxLayout(w)
         self.combo = QLineEdit()
-        self.combo.setPlaceholderText("e.g. ctrl+shift+c, ctrl+backspace, shift, space, f13")
+        self.combo.setPlaceholderText(tr("e.g. ctrl+shift+c, ctrl+backspace, shift, space, f13"))
         self.recorder = KeyRecorder()
         self.recorder.recorded.connect(self.combo.setText)
         kl.addWidget(self.combo)
         kl.addWidget(self.recorder)
-        kl.addWidget(QLabel("Held for as long as the mouse button is held."))
+        kl.addWidget(QLabel(tr("Held for as long as the mouse button is held.")))
         self.stack.addWidget(w)
 
         self.shortcut = QComboBox()
         for name, combo in p.SHORTCUTS.items():
-            self.shortcut.addItem(f"{name}  ({combo})", name)
+            self.shortcut.addItem(f"{label(name)}  ({combo})", name)
         self.stack.addWidget(self.shortcut)
 
         self.system = QComboBox()
-        for name in p.CONSUMER:
-            self.system.addItem(name, name)
+        fill(self.system, p.CONSUMER)
         self.stack.addWidget(self.system)
 
         w = QWidget()
         tl = QVBoxLayout(w)
         self.text = QLineEdit()
-        self.text.setPlaceholderText("Text to type, e.g. your username (US layout, ASCII)")
+        self.text.setPlaceholderText(tr("Text to type, e.g. your username (US layout, ASCII)"))
         tl.addWidget(self.text)
-        tl.addWidget(QLabel("Typed once per press. Up to ~60 characters, shared with macros."))
+        tl.addWidget(QLabel(tr("Typed once per press. Up to ~60 characters, shared with macros.")))
         self.stack.addWidget(w)
 
         self.macro = QComboBox()
@@ -240,7 +264,7 @@ class ActionEditor(QWidget):
         w = QWidget()
         dl = QHBoxLayout(w)
         self.dpi = QComboBox()
-        self.dpi.addItems(DPI_ACTIONS)
+        fill(self.dpi, DPI_ACTIONS)
         self.dpi_lock = QSpinBox()
         self.dpi_lock.setRange(200, 1200)
         self.dpi_lock.setSingleStep(100)
@@ -251,22 +275,37 @@ class ActionEditor(QWidget):
 
         w = QWidget()
         fl = QFormLayout(w)
-        self.fire_interval = QSpinBox()
-        self.fire_interval.setRange(5, 255)
-        self.fire_interval.setSuffix(" ms")
-        self.fire_count = QSpinBox()
-        self.fire_count.setRange(0, 255)
-        self.fire_count.setSpecialValueText("while held")
-        fl.addRow("Interval", self.fire_interval)
-        fl.addRow("Clicks", self.fire_count)
+        self.click_button = QComboBox()
+        fill(self.click_button, p.AUTOCLICK_BUTTONS)
+        self.click_mode = QComboBox()
+        for mode, text in (("hold", tr("While held")), ("toggle", tr("Press to start, press again to stop")),
+                           ("count", tr("Fixed number of clicks"))):
+            self.click_mode.addItem(text, mode)
+        self.click_ms = QSpinBox()
+        self.click_ms.setRange(p.AUTOCLICK_MIN, p.AUTOCLICK_MAX)
+        self.click_ms.setSuffix(" ms")
+        self.click_ms.setValue(p.AUTOCLICK_LINUX_MIN)
+        self.click_count = QSpinBox()
+        self.click_count.setRange(1, 255)
+        self.click_count.setValue(2)
+        self.click_rate = QLabel()
+        self.click_rate.setWordWrap(True)
+        fl.addRow(tr("Clicks with"), self.click_button)
+        fl.addRow(tr("Mode"), self.click_mode)
+        fl.addRow(tr("Interval"), self.click_ms)
+        fl.addRow(tr("Clicks"), self.click_count)
+        fl.addRow("", self.click_rate)
+        self.click_ms.valueChanged.connect(self._click_hints)
+        self.click_mode.currentIndexChanged.connect(self._click_hints)
+        self._click_hints()
         self.stack.addWidget(w)
 
         self.special = QComboBox()
-        self.special.addItems(SPECIAL)
+        fill(self.special, SPECIAL)
         self.stack.addWidget(self.special)
 
         self.raw = QLineEdit()
-        self.raw.setPlaceholderText("Any sm809 action string (see `sm809 actions`)")
+        self.raw.setPlaceholderText(tr("Any sm809 action string (see `sm809 actions`)"))
         self.stack.addWidget(self.raw)
 
         self.error = QLabel()
@@ -277,12 +316,23 @@ class ActionEditor(QWidget):
 
         self.type.currentIndexChanged.connect(self.stack.setCurrentIndex)
         self.type.currentIndexChanged.connect(self._emit)
-        for wdg in (self.mouse, self.shortcut, self.system, self.macro, self.dpi, self.special):
+        for wdg in (self.mouse, self.shortcut, self.system, self.macro, self.dpi, self.special,
+                    self.click_button, self.click_mode):
             wdg.currentIndexChanged.connect(self._emit)
         for wdg in (self.combo, self.text, self.raw):
             wdg.textChanged.connect(self._emit)
-        for wdg in (self.dpi_lock, self.fire_interval, self.fire_count):
+        for wdg in (self.dpi_lock, self.click_ms, self.click_count):
             wdg.valueChanged.connect(self._emit)
+
+    def _click_hints(self, *_):
+        self.click_count.setEnabled(self.click_mode.currentData() == "count")
+        rate = round(1000 / self.click_ms.value(), 1)
+        text = tr("About {rate:g} clicks per second").format(rate=rate)
+        if self.click_ms.value() < p.AUTOCLICK_LINUX_MIN:
+            text += "\n" + tr("Linux may ignore clicks this fast; use {0} ms or more.").format(p.AUTOCLICK_LINUX_MIN)
+        if self.click_mode.currentData() == "toggle":
+            text += "\n" + tr("Turning it off can leave the button held down; a normal click releases it.")
+        self.click_rate.setText(text)
 
     def set_macros(self, names: list[str]):
         self._loading = True
@@ -300,7 +350,7 @@ class ActionEditor(QWidget):
         self.stack.setCurrentIndex(t)
         low = a.lower()
         if t == 0:
-            self.mouse.setCurrentText(low)
+            pick(self.mouse, low)
         elif t == 1:
             self.combo.setText(low)
         elif t == 2:
@@ -312,15 +362,21 @@ class ActionEditor(QWidget):
         elif t == 5:
             self.macro.setCurrentText(a[6:])
         elif t == 6:
-            self.dpi.setCurrentText("dpi-lock" if low.startswith("dpi-lock") else low)
+            pick(self.dpi, "dpi-lock" if low.startswith("dpi-lock") else low)
             if ":" in low:
                 self.dpi_lock.setValue(int(low.split(":")[1]))
         elif t == 7:
-            interval, count = (50, 3) if low == "triple-fire" else map(int, low.split(":")[1:])
-            self.fire_interval.setValue(interval)
-            self.fire_count.setValue(count)
+            try:
+                button, ms, mode = p.parse_autoclick(low)
+            except p.ProtocolError:  # hand-edited profile
+                button, ms, mode = "left", 50, "hold"
+            pick(self.click_button, button)
+            self.click_ms.setValue(ms)
+            pick(self.click_mode, "count" if mode.isdigit() else mode)
+            if mode.isdigit():
+                self.click_count.setValue(int(mode))
         elif t == 8:
-            self.special.setCurrentText(low)
+            pick(self.special, low)
         else:
             self.raw.setText(a)
         self._loading = False
@@ -328,16 +384,18 @@ class ActionEditor(QWidget):
     def action(self) -> str:
         t = self.type.currentIndex()
         return [
-            lambda: self.mouse.currentText(),
+            lambda: self.mouse.currentData(),
             lambda: self.combo.text().strip().lower(),
             lambda: self.shortcut.currentData() or "",
             lambda: self.system.currentData() or "",
             lambda: "text:" + self.text.text(),
             lambda: "macro:" + self.macro.currentText(),
-            lambda: (f"dpi-lock:{self.dpi_lock.value()}" if self.dpi.currentText() == "dpi-lock"
-                     else self.dpi.currentText()),
-            lambda: f"fire:{self.fire_interval.value()}:{self.fire_count.value()}",
-            lambda: self.special.currentText(),
+            lambda: (f"dpi-lock:{self.dpi_lock.value()}" if self.dpi.currentData() == "dpi-lock"
+                     else self.dpi.currentData()),
+            lambda: (f"autoclick:{self.click_button.currentData()}:{self.click_ms.value()}:"
+                     + (str(self.click_count.value()) if self.click_mode.currentData() == "count"
+                        else self.click_mode.currentData())),
+            lambda: self.special.currentData(),
             lambda: self.raw.text().strip(),
         ][t]()
 
@@ -347,6 +405,68 @@ class ActionEditor(QWidget):
     def _emit(self, *_):
         if not self._loading:
             self.changed.emit(self.action())
+
+
+# ---------------------------------------------------------------- mouse picture
+
+# Centres of the numbers printed on buttons.png, in image pixels.
+BADGES = {1: (334, 386), 2: (344, 530), 3: (387, 481), 4: (426, 436), 5: (368, 623), 6: (403, 562),
+          7: (410, 754), 8: (434, 677), 9: (462, 571), 10: (444, 142), 11: (469, 227), 12: (523, 123),
+          13: (662, 96), 14: (649, 221), 15: (682, 413), 16: (694, 503), 17: (617, 164), 18: (651, 278)}
+BADGE_RADIUS = 28  # covers the printed number; neighbours are 59 px apart
+PICTURE = QRectF(195, 35, 610, 930)  # the image without its empty margins
+
+
+class MousePicture(QWidget):
+    """The mouse with large clickable button numbers; scales with the window."""
+    clicked = Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        self.pixmap = QPixmap(asset("buttons.png"))
+        self.selected = 0
+        self.setMinimumSize(400, 610)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def select(self, button: int):
+        self.selected = button
+        self.update()
+
+    def _view(self) -> tuple[float, float, float]:
+        scale = min(self.width() / PICTURE.width(), self.height() / PICTURE.height())
+        return scale, (self.width() - PICTURE.width() * scale) / 2, 0.0
+
+    def center(self, button: int) -> QPointF:
+        scale, dx, dy = self._view()
+        x, y = BADGES[button]
+        return QPointF((x - PICTURE.x()) * scale + dx, (y - PICTURE.y()) * scale + dy)
+
+    def paintEvent(self, ev):
+        scale, dx, dy = self._view()
+        g = QPainter(self)
+        g.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        g.drawPixmap(QRectF(dx, dy, PICTURE.width() * scale, PICTURE.height() * scale), self.pixmap, PICTURE)
+        font = self.font()
+        font.setBold(True)
+        font.setPixelSize(max(round(35 * scale), 1))
+        g.setFont(font)
+        rad = BADGE_RADIUS * scale
+        for b in BADGES:
+            on = b == self.selected
+            c = self.center(b)
+            g.setPen(QPen(QColor("white"), 2))
+            g.setBrush(QColor("#ffb000" if on else "#0b63ce"))
+            g.drawEllipse(c, rad, rad)
+            g.setPen(QColor("black" if on else "white"))
+            g.drawText(QRectF(c.x() - rad, c.y() - rad, 2 * rad, 2 * rad), Qt.AlignmentFlag.AlignCenter, str(b))
+
+    def mousePressEvent(self, ev):
+        rad = BADGE_RADIUS * self._view()[0]
+        for b in BADGES:
+            d = ev.position() - self.center(b)
+            if d.x() ** 2 + d.y() ** 2 <= rad ** 2:
+                self.clicked.emit(b)
+                return
 
 
 # ---------------------------------------------------------------- main window
@@ -360,7 +480,7 @@ class Window(QMainWindow):
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(QIcon(asset("icon.png")))
-        self.resize(880, 780)
+        self.resize(1120, 860)
         self.bridge = Bridge()
         self.bridge.done.connect(lambda cb, res: cb(res))
         self.cand: hidraw.Candidate | None = None
@@ -377,12 +497,12 @@ class Window(QMainWindow):
         root.addLayout(self._build_header())
         self.tabs = QTabWidget()
         root.addWidget(self.tabs)
-        self.tabs.addTab(self._build_buttons(), "Buttons")
-        self.tabs.addTab(self._build_dpi(), "DPI")
-        self.tabs.addTab(self._build_performance(), "Performance && power")
-        self.tabs.addTab(self._build_lighting(), "Lighting")
-        self.tabs.addTab(self._build_macros(), "Macros")
-        self.tabs.addTab(self._build_settings(), "Settings")
+        self.tabs.addTab(self._build_buttons(), tr("Buttons"))
+        self.tabs.addTab(self._build_dpi(), tr("DPI"))
+        self.tabs.addTab(self._build_performance(), tr("Performance && power"))
+        self.tabs.addTab(self._build_lighting(), tr("Lighting"))
+        self.tabs.addTab(self._build_macros(), tr("Macros"))
+        self.tabs.addTab(self._build_settings(), tr("Settings"))
 
         self.load_profile(self.name)
         self.refresh_device()
@@ -415,8 +535,8 @@ class Window(QMainWindow):
     def _update_title(self):
         active = profile.active_name()
         self.setWindowTitle(f"{APP_NAME} — {self.name}{' *' if self.dirty else ''}"
-                            f"{'  (active)' if self.name == active else ''}")
-        self.active_label.setText(f"Active on mouse: <b>{active}</b>")
+                            f"{tr('  (active)') if self.name == active else ''}")
+        self.active_label.setText(tr("Active on mouse: <b>{0}</b>").format(active))
 
     def wheel_editable(self) -> bool:
         return not (self.cand and self.cand.pid in p.NO_WHEEL_BINDING_PIDS)
@@ -426,34 +546,36 @@ class Window(QMainWindow):
     def _build_header(self):
         outer = QVBoxLayout()
         row = QHBoxLayout()
-        self.device_label = QLabel("Looking for the mouse…")
+        self.device_label = QLabel(tr("Looking for the mouse…"))
         self.device_label.setWordWrap(True)
         row.addWidget(self.device_label, 1)
-        refresh = QPushButton("Refresh")
+        refresh = QPushButton(tr("Refresh"))
         refresh.clicked.connect(self.refresh_device)
         row.addWidget(refresh)
         outer.addLayout(row)
 
         row = QHBoxLayout()
-        row.addWidget(QLabel("Profile:"))
+        row.addWidget(QLabel(tr("Profile:")))
         self.profile_combo = QComboBox()
         self.profile_combo.setMinimumWidth(140)
         self.profile_combo.activated.connect(lambda i: self.switch_profile(self.profile_combo.itemText(i)))
         row.addWidget(self.profile_combo)
         manage = QToolButton()
-        manage.setText("Profile ▾")
+        manage.setText(tr("Profile ▾"))
         manage.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(manage)
-        for text, fn in (("New…", self.new_profile), ("Duplicate…", self.dup_profile),
-                         ("Rename…", self.rename_profile), ("Delete", self.delete_profile)):
+        for text, fn in ((tr("New…"), self.new_profile), (tr("Duplicate…"), self.dup_profile),
+                         (tr("Rename…"), self.rename_profile), (tr("Delete"), self.delete_profile)):
             menu.addAction(text, fn)
+        menu.addSeparator()
+        menu.addAction(tr("Import from Windows…"), self.import_psf)
         manage.setMenu(menu)
         row.addWidget(manage)
         row.addStretch()
-        save = QPushButton("Save")
+        save = QPushButton(tr("Save"))
         save.clicked.connect(self.save)
         row.addWidget(save)
-        self.apply_btn = QPushButton("Save && apply")
+        self.apply_btn = QPushButton(tr("Save && apply"))
         self.apply_btn.setDefault(True)
         self.apply_btn.clicked.connect(lambda: self.apply())
         row.addWidget(self.apply_btn)
@@ -473,17 +595,17 @@ class Window(QMainWindow):
     def _build_buttons(self):
         w = QWidget()
         lay = QHBoxLayout(w)
-        img = QLabel()
-        img.setPixmap(QPixmap(asset("buttons.png")).scaled(260, 260, Qt.AspectRatioMode.KeepAspectRatio,
-                                                           Qt.TransformationMode.SmoothTransformation))
-        img.setAlignment(Qt.AlignmentFlag.AlignTop)
-        lay.addWidget(img)
+        self.picture = MousePicture()
+        self.picture.clicked.connect(lambda b: self.button_list.setCurrentRow(b - 1))
+        lay.addWidget(self.picture, 1)
         right = QVBoxLayout()
         self.button_list = QListWidget()
-        self.button_list.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        font.setPointSizeF(font.pointSizeF() + 1)
+        self.button_list.setFont(font)
         self.button_list.currentRowChanged.connect(self._select_button)
         right.addWidget(self.button_list, 1)
-        box = QGroupBox("Action")
+        box = QGroupBox(tr("Action"))
         bl = QVBoxLayout(box)
         self.button_note = QLabel()
         self.button_note.setWordWrap(True)
@@ -491,7 +613,7 @@ class Window(QMainWindow):
         self.editor = ActionEditor()
         self.editor.changed.connect(self._action_changed)
         bl.addWidget(self.editor)
-        reset = QPushButton("Reset to factory default")
+        reset = QPushButton(tr("Reset to factory default"))
         reset.clicked.connect(lambda: self.editor.set_action(p.DEFAULT_BUTTONS[self.current_button()])
                               or self._action_changed(self.editor.action()))
         bl.addWidget(reset)
@@ -509,10 +631,10 @@ class Window(QMainWindow):
             action = self.prof["buttons"].get(name, p.DEFAULT_BUTTONS[b])
             note = ""
             if chord and b in p.CHORD_CODES:
-                note = "  [profile switching]"
+                note = tr("  [profile switching]")
             if b in (17, 18) and not self.wheel_editable():
-                note = "  [fixed]"
-            item = QListWidgetItem(f"{b:>2}  {name:<11} {action}{note}")
+                note = tr("  [fixed]")
+            item = QListWidgetItem(f"{b:>2}  {label(name):<20} {describe(action)}{note}")
             item.setData(Qt.ItemDataRole.UserRole, b)
             self.button_list.addItem(item)
         self.button_list.blockSignals(False)
@@ -527,6 +649,7 @@ class Window(QMainWindow):
         if row < 0:
             return
         b = self.current_button()
+        self.picture.select(b)
         name = p.BUTTON_NAMES[b]
         self.editor.set_macros(list(self.prof.get("macros", {})))
         self.editor.set_action(self.prof["buttons"].get(name, p.DEFAULT_BUTTONS[b]))
@@ -534,10 +657,10 @@ class Window(QMainWindow):
         notes = []
         fixed = b in (17, 18) and not self.wheel_editable()
         if fixed:
-            notes.append("This mouse revision can't remap the wheel (the vendor tool can't either).")
+            notes.append(tr("This mouse revision can't remap the wheel (the vendor tool can't either)."))
         if profile.settings()["chord"] and b in p.CHORD_CODES:
-            notes.append("Wheel + DPI+ profile switching is on, so this button is handled by the "
-                         "switcher (Settings tab). This binding applies when switching is off.")
+            notes.append(tr("Wheel + DPI+ profile switching is on, so this button is handled by the "
+                         "switcher (Settings tab). This binding applies when switching is off."))
         self.button_note.setText("\n".join(notes))
         self.editor.setEnabled(not fixed)
 
@@ -548,7 +671,9 @@ class Window(QMainWindow):
             if action.startswith("text:"):
                 p.text_steps(action[5:])
                 if not action[5:]:
-                    raise p.ProtocolError("enter some text")
+                    raise p.ProtocolError(tr("enter some text"))
+            elif action.startswith("autoclick:"):
+                p.compile_autoclick(action)
             else:
                 modes = {n: (m.get("mode", "once"), 1) for n, m in self.prof.get("macros", {}).items()}
                 p.action_code(action, b, modes)
@@ -562,7 +687,7 @@ class Window(QMainWindow):
         self.prof["buttons"][name] = action
         item = self.button_list.currentItem()
         if item:
-            item.setText(f"{b:>2}  {name:<11} {action}")
+            item.setText(f"{b:>2}  {label(name):<20} {describe(action)}")
         self.mark_dirty()
 
     # ---------------------------------------------------------- DPI tab
@@ -580,8 +705,8 @@ class Window(QMainWindow):
         self.stage_current = QSpinBox()
         self.stage_current.setRange(1, p.MAX_STAGES)
         self.stage_current.valueChanged.connect(self._dpi_changed)
-        top.addRow("Stages", self.stage_count)
-        top.addRow("Start on stage", self.stage_current)
+        top.addRow(tr("Stages"), self.stage_count)
+        top.addRow(tr("Start on stage"), self.stage_current)
         lay.addLayout(top)
         grid = QGridLayout()
         self.stage_spins, self.stage_colors = [], []
@@ -593,7 +718,7 @@ class Window(QMainWindow):
             spin.valueChanged.connect(self._dpi_changed)
             col = ColorButton()
             col.changed.connect(self._dpi_changed)
-            grid.addWidget(QLabel(f"Stage {i + 1}"), i, 0)
+            grid.addWidget(QLabel(tr("Stage {0}").format(i + 1)), i, 0)
             grid.addWidget(spin, i, 1)
             grid.addWidget(col, i, 2)
             self.stage_spins.append(spin)
@@ -651,19 +776,19 @@ class Window(QMainWindow):
         self.lod = QComboBox()
         self.lod.addItem("1 mm", 1)
         self.lod.addItem("2 mm", 2)
-        self.angle = QCheckBox("Angle snap")
-        self.motion = QCheckBox("Motion sync")
-        self.ripple = QCheckBox("Ripple control")
+        self.angle = QCheckBox(tr("Angle snap"))
+        self.motion = QCheckBox(tr("Motion sync"))
+        self.ripple = QCheckBox(tr("Ripple control"))
         self.sleep = QSpinBox()
         self.sleep.setRange(1, 20)
-        self.wake = QCheckBox("Wake on movement")
-        self.move_light = QCheckBox("Lighting off while moving")
-        f.addRow("Polling rate", self.rate)
-        f.addRow("Lift-off distance", self.lod)
+        self.wake = QCheckBox(tr("Wake on movement"))
+        self.move_light = QCheckBox(tr("Lighting off while moving"))
+        f.addRow(tr("Polling rate"), self.rate)
+        f.addRow(tr("Lift-off distance"), self.lod)
         f.addRow("", self.angle)
         f.addRow("", self.motion)
         f.addRow("", self.ripple)
-        f.addRow("Sleep time (1-20)", self.sleep)
+        f.addRow(tr("Sleep time (1-20)"), self.sleep)
         f.addRow("", self.wake)
         f.addRow("", self.move_light)
         for wdg in (self.rate, self.lod):
@@ -709,16 +834,16 @@ class Window(QMainWindow):
         self.light_color = ColorButton()
         self.light_bright = QSpinBox()
         self.light_bright.setRange(0, 4)
-        self.light_bright.setSpecialValueText("default")
+        self.light_bright.setSpecialValueText(tr("default"))
         self.light_speed = QSpinBox()
         self.light_speed.setRange(0, 3)
-        self.light_speed.setSpecialValueText("default")
-        f.addRow("Effect", self.light_mode)
-        f.addRow("Colour (static only)", self.light_color)
-        f.addRow("Brightness", self.light_bright)
-        f.addRow("Speed", self.light_speed)
-        note = QLabel("Most effects ignore brightness and speed. Red/green/blue need brightness, "
-                      "so they default to full.")
+        self.light_speed.setSpecialValueText(tr("default"))
+        f.addRow(tr("Effect"), self.light_mode)
+        f.addRow(tr("Colour (static only)"), self.light_color)
+        f.addRow(tr("Brightness"), self.light_bright)
+        f.addRow(tr("Speed"), self.light_speed)
+        note = QLabel(tr("Most effects ignore brightness and speed. Red/green/blue need brightness, "
+                      "so they default to full."))
         note.setWordWrap(True)
         f.addRow(note)
         self.light_mode.currentIndexChanged.connect(self._light_changed)
@@ -736,7 +861,7 @@ class Window(QMainWindow):
         if self._loading:
             return
         li = self.prof["lighting"]
-        li["mode"] = self.light_mode.currentText()
+        li["mode"] = self.light_mode.currentData()
         li["color"] = self.light_color.color
         for key, spin in (("brightness", self.light_bright), ("speed", self.light_speed)):
             if spin.value():
@@ -752,8 +877,8 @@ class Window(QMainWindow):
         modes = self.light_modes()
         if li["mode"] not in modes:
             modes.append(li["mode"])
-        self.light_mode.addItems(modes)
-        self.light_mode.setCurrentText(li["mode"])
+        fill(self.light_mode, modes)
+        pick(self.light_mode, li["mode"])
         self.light_color.set_color(li.get("color", "#ffffff"))
         self.light_color.setEnabled(li["mode"] == "static")
         self.light_bright.setValue(li.get("brightness", 0))
@@ -769,8 +894,8 @@ class Window(QMainWindow):
         self.macro_list.currentTextChanged.connect(self._select_macro)
         left.addWidget(self.macro_list)
         row = QHBoxLayout()
-        for text, fn in (("Add", self.add_macro), ("Rename", self.rename_macro),
-                         ("Remove", self.remove_macro)):
+        for text, fn in ((tr("Add"), self.add_macro), (tr("Rename"), self.rename_macro),
+                         (tr("Remove"), self.remove_macro)):
             b = QPushButton(text)
             b.clicked.connect(fn)
             row.addWidget(b)
@@ -779,31 +904,32 @@ class Window(QMainWindow):
         right = QVBoxLayout()
         f = QFormLayout()
         self.macro_mode = QComboBox()
-        for mode, label in (("once", "Run once"), ("repeat", "Repeat N times"),
-                            ("hold", "Repeat while held"), ("toggle", "Repeat until any key")):
+        for mode, label in (("once", tr("Run once")), ("repeat", tr("Repeat N times")),
+                            ("hold", tr("Repeat while held")), ("toggle", tr("Repeat until any key"))):
             self.macro_mode.addItem(label, mode)
         self.macro_repeat = QSpinBox()
         self.macro_repeat.setRange(1, 255)
-        f.addRow("Mode", self.macro_mode)
-        f.addRow("Repeat", self.macro_repeat)
+        f.addRow(tr("Mode"), self.macro_mode)
+        f.addRow(tr("Repeat"), self.macro_repeat)
         right.addLayout(f)
         self.macro_steps = QPlainTextEdit()
         self.macro_steps.setPlaceholderText(
-            "One step per line:\n  tap:a   down:ctrl   up:ctrl   delay:100\n"
-            "  tap:KEY@MS waits MS after the key; mouse-left/right/middle work as keys")
+            tr("One step per line:\n  tap:a   down:ctrl   up:ctrl   delay:100\n"
+            "  tap:KEY@MS waits MS after the key; mouse-left/right/middle work as keys"))
         right.addWidget(self.macro_steps)
         row = QHBoxLayout()
         self.macro_rec = MacroRecorder()
         self.macro_rec.step.connect(self.macro_steps.appendPlainText)
         row.addWidget(self.macro_rec)
-        add_text = self.macro_text_btn = QPushButton("Insert text…")
+        add_text = self.macro_text_btn = QPushButton(tr("Insert text…"))
         add_text.clicked.connect(self._insert_text)
         row.addWidget(add_text)
-        clear = QPushButton("Clear")
+        clear = QPushButton(tr("Clear"))
         clear.clicked.connect(self.macro_steps.clear)
         row.addWidget(clear)
         right.addLayout(row)
         self.macro_error = QLabel()
+        self.macro_error.setWordWrap(True)
         self.macro_error.setStyleSheet("color:#d33")
         right.addWidget(self.macro_error)
         lay.addLayout(right, 1)
@@ -845,15 +971,20 @@ class Window(QMainWindow):
         self.macro_repeat.setEnabled(self.macro_mode.currentData() == "repeat")
         try:
             data = p.macro_events(steps)
-            self.macro_error.setText(f"{len(data) // 3} events, {len(data)} of {p.MAX_MACRO_BYTES} bytes")
+            self.macro_error.setText(tr("{0} events, {1} of {2} bytes").format(len(data) // 3, len(data), p.MAX_MACRO_BYTES))
             self.macro_error.setStyleSheet("color:gray")
+            if p.fast_clicks(steps, self.macro_mode.currentData() != "once"):
+                self.macro_error.setText(tr(
+                    "Linux may ignore these clicks: leave {0} ms or more after each press and release.").format(
+                        p.DEBOUNCE_SAFE))
+                self.macro_error.setStyleSheet("color:#b36b00")
         except (p.ProtocolError, ValueError) as e:
             self.macro_error.setText(str(e))
             self.macro_error.setStyleSheet("color:#d33")
         self.mark_dirty()
 
     def _insert_text(self):
-        text, ok = QInputDialog.getText(self, "Insert text", "Text to type:")
+        text, ok = QInputDialog.getText(self, tr("Insert text"), tr("Text to type:"))
         if ok and text:
             try:
                 self.macro_steps.appendPlainText("\n".join(p.text_steps(text)))
@@ -861,7 +992,7 @@ class Window(QMainWindow):
                 QMessageBox.warning(self, APP_NAME, str(e))
 
     def add_macro(self):
-        name, ok = QInputDialog.getText(self, "New macro", "Name:")
+        name, ok = QInputDialog.getText(self, tr("New macro"), tr("Name:"))
         if ok and name and name not in self.prof["macros"]:
             self.prof["macros"][name] = {"mode": "once", "repeat": 1, "steps": []}
             self.load_macros()
@@ -873,7 +1004,7 @@ class Window(QMainWindow):
         if not item:
             return
         old = item.text()
-        new, ok = QInputDialog.getText(self, "Rename macro", "Name:", text=old)
+        new, ok = QInputDialog.getText(self, tr("Rename macro"), tr("Name:"), text=old)
         if ok and new and new != old and new not in self.prof["macros"]:
             self.prof["macros"] = {new if k == old else k: v for k, v in self.prof["macros"].items()}
             for k, a in self.prof["buttons"].items():
@@ -890,8 +1021,7 @@ class Window(QMainWindow):
         name = item.text()
         users = [k for k, a in self.prof["buttons"].items() if a == f"macro:{name}"]
         if users:
-            QMessageBox.warning(self, APP_NAME, f"'{name}' is bound to {', '.join(users)}. "
-                                                "Rebind those buttons first.")
+            QMessageBox.warning(self, APP_NAME, tr("'{0}' is bound to {1}. Rebind those buttons first.").format(name, ', '.join(users)))
             return
         del self.prof["macros"][name]
         self.load_macros()
@@ -902,15 +1032,15 @@ class Window(QMainWindow):
     def _build_settings(self):
         w = QWidget()
         lay = QVBoxLayout(w)
-        box = QGroupBox("Profile switching")
+        box = QGroupBox(tr("Profile switching"))
         bl = QVBoxLayout(box)
-        self.chord = QCheckBox("Hold the wheel button and press DPI+ to switch to the next profile")
+        self.chord = QCheckBox(tr("Hold the wheel button and press DPI+ to switch to the next profile"))
         self.chord.toggled.connect(self._chord_toggled)
         bl.addWidget(self.chord)
-        info = QLabel("Uses a small background service (started now and at login). A quick wheel "
+        info = QLabel(tr("Uses a small background service (started now and at login). A quick wheel "
                       "click is still a middle click, holding it still holds the middle button, and "
                       "DPI+ alone still raises DPI. Profiles in the order they're switched through "
-                      "(untick to skip):")
+                      "(untick to skip):"))
         info.setWordWrap(True)
         bl.addWidget(info)
         self.cycle_list = QListWidget()
@@ -918,29 +1048,29 @@ class Window(QMainWindow):
         self.cycle_list.itemChanged.connect(self._cycle_changed)
         bl.addWidget(self.cycle_list)
         row = QHBoxLayout()
-        for text, d in (("Move up", -1), ("Move down", 1)):
+        for text, d in ((tr("Move up"), -1), (tr("Move down"), 1)):
             b = QPushButton(text)
             b.clicked.connect(lambda _=False, d=d: self._move_cycle(d))
             row.addWidget(b)
         row.addStretch()
         self.daemon_label = QLabel()
         row.addWidget(self.daemon_label)
-        start = QPushButton("Start service")
+        start = QPushButton(tr("Start service"))
         start.clicked.connect(lambda: (daemon.start_background(), QTimer.singleShot(1500, self._poll)))
         row.addWidget(start)
         bl.addLayout(row)
         lay.addWidget(box)
 
-        box = QGroupBox("System")
+        box = QGroupBox(tr("System"))
         bl = QVBoxLayout(box)
         self.access_label = QLabel()
         self.access_label.setWordWrap(True)
         bl.addWidget(self.access_label)
         row = QHBoxLayout()
-        udev = QPushButton("Install device permission rule (asks for your password)")
+        udev = QPushButton(tr("Install device permission rule (asks for your password)"))
         udev.clicked.connect(self.install_udev)
         row.addWidget(udev)
-        menu = QPushButton("Add to application menu")
+        menu = QPushButton(tr("Add to application menu"))
         menu.clicked.connect(self.install_menu_entry)
         row.addWidget(menu)
         row.addStretch()
@@ -984,6 +1114,11 @@ class Window(QMainWindow):
     def _chord_toggled(self, on: bool):
         if self._loading:
             return
+        if not self.confirm_overwrite():
+            self._loading = True
+            self.chord.setChecked(not on)
+            self._loading = False
+            return
         s = profile.settings()
         s["chord"] = on
         profile.save_settings(s)
@@ -994,7 +1129,7 @@ class Window(QMainWindow):
             daemon.remove_autostart()
             daemon.stop()
         self.fill_button_list()
-        self.statusBar().showMessage("Switching setting saved — applying buttons…")
+        self.statusBar().showMessage(tr("Switching setting saved — applying buttons…"))
         self.apply(only=["buttons"])
 
     def install_udev(self):
@@ -1002,8 +1137,8 @@ class Window(QMainWindow):
         script = (f"install -m 0644 '{rule}' /etc/udev/rules.d/70-sm809.rules && "
                   "udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw")
         if subprocess.call(["pkexec", "sh", "-c", script]) == 0:
-            QMessageBox.information(self, APP_NAME, "Installed. Replug the mouse or receiver if "
-                                                    "it still isn't accessible.")
+            QMessageBox.information(self, APP_NAME, tr("Installed. Replug the mouse or receiver if "
+                                                    "it still isn't accessible."))
             QTimer.singleShot(1500, self.refresh_device)
 
     def install_menu_entry(self):
@@ -1017,14 +1152,16 @@ class Window(QMainWindow):
             f.write("[Desktop Entry]\nType=Application\nName=SM809 Pro\n"
                     "Comment=Configure the Solakaka SM809 Pro mouse\n"
                     f"Exec={exe} gui\nIcon=sm809\nCategories=Settings;HardwareSettings;\n")
-        QMessageBox.information(self, APP_NAME, "Added “SM809 Pro” to the application menu.")
+        QMessageBox.information(self, APP_NAME, tr("Added “SM809 Pro” to the application menu."))
 
     # ---------------------------------------------------------- profiles
 
     def load_profile(self, name: str):
+        prof = copy.deepcopy(profile.load(name))
         self._loading = True
         self.name = name
-        self.prof = copy.deepcopy(profile.load(name))
+        self.stamp = self._stamp()
+        self.prof = prof
         self.prof.setdefault("macros", {})
         self.prof["buttons"] = {p.BUTTON_NAMES[p.button_id(k)]: v for k, v in self.prof["buttons"].items()}
         self.fill_button_list()
@@ -1040,7 +1177,7 @@ class Window(QMainWindow):
     def confirm_discard(self) -> bool:
         if not self.dirty:
             return True
-        r = QMessageBox.question(self, APP_NAME, f"Save changes to '{self.name}'?",
+        r = QMessageBox.question(self, APP_NAME, tr("Save changes to '{0}'?").format(self.name),
                                  QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel)
         if r == QMessageBox.StandardButton.Save:
             return self.save()
@@ -1065,43 +1202,65 @@ class Window(QMainWindow):
     def save(self) -> bool:
         err = self.validate()
         if err:
-            QMessageBox.warning(self, APP_NAME, f"Can't save '{self.name}': {err}")
+            QMessageBox.warning(self, APP_NAME, tr("Can't save '{0}': {1}").format(self.name, err))
             return False
+        if self._stamp() not in (None, self.stamp):
+            r = QMessageBox.question(self, APP_NAME, tr(
+                "'{0}' was changed outside this window. Replace those changes with what is shown here?").format(
+                    self.name))
+            if r != QMessageBox.StandardButton.Yes:
+                return False
         profile.save(self.name, self.prof)
+        self.stamp = self._stamp()
         self.dirty = False
         self._update_title()
-        self.statusBar().showMessage(f"Saved '{self.name}'", 3000)
+        self.statusBar().showMessage(tr("Saved '{0}'").format(self.name), 3000)
         return True
 
     def _ask_name(self, title: str, text: str = "") -> str | None:
-        name, ok = QInputDialog.getText(self, title, "Profile name:", text=text)
+        name, ok = QInputDialog.getText(self, title, tr("Profile name:"), text=text)
         name = name.strip()
         if not ok or not name:
             return None
         if "/" in name or name in profile.list_profiles():
-            QMessageBox.warning(self, APP_NAME, f"Can't use the name '{name}'.")
+            QMessageBox.warning(self, APP_NAME, tr("Can't use the name '{0}'.").format(name))
             return None
         return name
 
     def new_profile(self):
         if not self.confirm_discard():
             return
-        name = self._ask_name("New profile")
+        name = self._ask_name(tr("New profile"))
         if name:
             profile.profile_path(name).write_text(profile.default_text())
             self.load_profile(name)
 
+    def import_psf(self):
+        if not self.confirm_discard():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, tr("Import from Windows…"), "", "SM809 (*.psf)")
+        if not path:
+            return
+        try:
+            name, warnings = psf.import_file(path)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, APP_NAME, tr("Couldn't import: {0}").format(e))
+            return
+        self.load_profile(name)
+        QMessageBox.information(self, APP_NAME, "\n".join(
+            [tr("Imported as '{0}'. Nothing was sent to the mouse yet.").format(name), *warnings]))
+
     def dup_profile(self):
-        name = self._ask_name("Duplicate profile", f"{self.name}-copy")
+        name = self._ask_name(tr("Duplicate profile"), f"{self.name}-copy")
         if name:
             profile.save(name, self.prof)
             self.load_profile(name)
 
     def rename_profile(self):
         if self.name == "default":
-            QMessageBox.information(self, APP_NAME, "The default profile can't be renamed.")
+            QMessageBox.information(self, APP_NAME, tr("The default profile can't be renamed."))
             return
-        name = self._ask_name("Rename profile", self.name)
+        name = self._ask_name(tr("Rename profile"), self.name)
         if name:
             profile.save(name, self.prof)
             profile.profile_path(self.name).unlink()
@@ -1117,9 +1276,9 @@ class Window(QMainWindow):
 
     def delete_profile(self):
         if self.name == "default":
-            QMessageBox.information(self, APP_NAME, "The default profile can't be deleted.")
+            QMessageBox.information(self, APP_NAME, tr("The default profile can't be deleted."))
             return
-        if QMessageBox.question(self, APP_NAME, f"Delete profile '{self.name}'?") != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self, APP_NAME, tr("Delete profile '{0}'?").format(self.name)) != QMessageBox.StandardButton.Yes:
             return
         profile.profile_path(self.name).unlink()
         self._rename_in_cycle(self.name, None)
@@ -1142,31 +1301,29 @@ class Window(QMainWindow):
                 return cand, dev.status(), True
             finally:
                 dev.close()
-        self.device_label.setText("Reading the mouse…")
+        self.device_label.setText(tr("Reading the mouse…"))
         self.run(work, self._device_read)
 
     def _device_read(self, res):
         if isinstance(res, Exception):
-            self.device_label.setText(f"Mouse error: {res}")
+            self.device_label.setText(tr("Mouse error: {0}").format(res))
             return
         cand, status, access = res
         self.cand, self.status = cand, status
         if not cand:
-            text = "No SM809 Pro found — plug in the cable or the 2.4G receiver."
+            text = tr("No SM809 Pro found — plug in the cable or the 2.4G receiver.")
         elif not access:
-            text = f"Found on {cand.path} but no permission — Settings → Install device permission rule."
+            text = tr("Found on {0} but no permission — Settings → Install device permission rule.").format(cand.path)
         elif not status:
-            text = f"Connected ({cand.mode}), no status reply."
+            text = tr("Connected ({0}), no status reply.").format(cand.mode)
         else:
-            text = (f"<b>Connected</b> via {cand.mode} · battery {status['battery']}%"
-                    f"{' (charging)' if status['charging'] == 1 else ''} · DPI stage {status['dpi_stage']}"
-                    f" · {status['polling_rate']} Hz · {status['sensor']}")
+            text = (tr("<b>Connected</b> via {0} · battery {1}%{2} · DPI stage {3} · {4} Hz · {5}").format(cand.mode, status['battery'], tr(" (charging)") if status['charging'] == 1 else '', status['dpi_stage'], status['polling_rate'], status['sensor']))
             if cand.bus == 0x05:
-                text += " · <i>read-only over Bluetooth</i>"
+                text += tr(" · <i>read-only over Bluetooth</i>")
         self.device_label.setText(text)
         self.access_label.setText(
-            "Device access: OK" if access else
-            "The mouse needs a udev rule so it can be configured without root.")
+            tr("Device access: OK") if access else
+            tr("The mouse needs a udev rule so it can be configured without root."))
         was = self._loading
         self._loading = True
         self.load_performance()
@@ -1174,8 +1331,27 @@ class Window(QMainWindow):
         self._loading = was
         self.fill_button_list()
 
+    def confirm_overwrite(self) -> bool:
+        """The mouse can't be read back, so warn before the first write."""
+        s = profile.settings()
+        if s["overwrite_ok"]:
+            return True
+        r = QMessageBox.warning(
+            self, APP_NAME,
+            tr("This replaces the settings stored on the mouse, and they can't be read back or backed up.\n\n"
+            "Every button goes to what this profile shows, and macros stored on the mouse may be "
+            "erased. Check the list of buttons before continuing.\n\nApply now?"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
+        if r != QMessageBox.StandardButton.Yes:
+            return False
+        s["overwrite_ok"] = True
+        profile.save_settings(s)
+        return True
+
     def apply(self, *, only=None):
         if self.busy:
+            return
+        if not self.confirm_overwrite():
             return
         if not only and not self.save():
             return
@@ -1185,37 +1361,62 @@ class Window(QMainWindow):
         def work():
             cand = hidraw.best_device()
             if not cand:
-                raise hidraw.DeviceError("no SM809 Pro found")
+                raise hidraw.DeviceError(tr("no SM809 Pro found"))
             if cand.bus == 0x05:
-                raise hidraw.DeviceError("the mouse refuses settings changes over Bluetooth; "
-                                         "connect the cable or the 2.4G receiver")
+                raise hidraw.DeviceError(tr("the mouse refuses settings changes over Bluetooth; "
+                                         "connect the cable or the 2.4G receiver"))
             dev = hidraw.Device(cand.path, cand.pid, cand.bus)
             try:
                 st = dev.status() or {}
-                sections = profile.compile_sections(
-                    prof, dev.seq, st.get("sensor_type", 17), only,
-                    wheel=cand.pid not in p.NO_WHEEL_BINDING_PIDS, chord=chord)
-                for _, packets in sections:
-                    for pkt in packets:
-                        dev.command(pkt)
+                def build(names):
+                    return profile.compile_sections(
+                        prof, dev.seq, st.get("sensor_type", 17), names,
+                        wheel=cand.pid not in p.NO_WHEEL_BINDING_PIDS, chord=chord)
+                _, bad = apply.send_checked(dev, prof, build, only or profile.SECTIONS)
             finally:
                 dev.close()
-            return cand
-        self.run(work, self._applied, "Applying to the mouse…")
+            return cand, bad
+        self.run(work, self._applied, tr("Applying to the mouse…"))
 
     def _applied(self, res):
         self.busy = False
         self.apply_btn.setEnabled(True)
         if isinstance(res, Exception):
             self.statusBar().showMessage("")
-            QMessageBox.warning(self, APP_NAME, f"Couldn't apply: {res}")
+            QMessageBox.warning(self, APP_NAME, tr("Couldn't apply: {0}").format(res))
             return
+        cand, bad = res
         profile.set_active(self.name)
         self._seen_active = self.name
         self._update_title()
-        self.statusBar().showMessage(f"Applied '{self.name}' via {res.mode}", 4000)
+        if bad:
+            self.statusBar().showMessage("")
+            labels = {"dpi": tr("DPI"), "performance": tr("Polling rate"), "lighting": tr("Lighting")}
+            QMessageBox.warning(self, APP_NAME, tr(
+                "The mouse didn't confirm: {0}. Move it closer to the receiver or use the cable, "
+                "and apply again.").format(", ".join(labels[n] for n in bad)))
+            return
+        self.statusBar().showMessage(
+            tr("'{0}' sent via {1}. Buttons and macros can't be read back, so try them.").format(
+                self.name, cand.mode), 10000)
+
+    def _stamp(self):
+        """Identifies the saved version of the open profile."""
+        try:
+            st = profile.profile_path(self.name).stat()
+        except OSError:
+            return None
+        return st.st_mtime_ns, st.st_size
 
     def _poll(self):
+        stamp = self._stamp()
+        if stamp and stamp != self.stamp and not self.dirty and not self.busy:  # edited elsewhere
+            try:
+                self.load_profile(self.name)
+                self.statusBar().showMessage(tr("'{0}' changed outside this window and was reloaded").format(
+                    self.name), 5000)
+            except (OSError, ValueError, KeyError):  # half-written or broken; look again later
+                pass
         active = profile.active_name()
         if active != self._seen_active:  # switched by the daemon
             self._seen_active = active
@@ -1223,7 +1424,7 @@ class Window(QMainWindow):
                 self.load_profile(active)
             self._update_title()
         on = daemon.running()
-        self.daemon_label.setText("Service: running" if on else "Service: not running")
+        self.daemon_label.setText(tr("Service: running") if on else tr("Service: not running"))
 
     def closeEvent(self, ev):
         if self.confirm_discard():
@@ -1236,6 +1437,11 @@ def main():
     app = QApplication(sys.argv[:1])
     app.setApplicationName(APP_NAME)
     app.setDesktopFileName("sm809")
+    if LANG != "en":  # Qt's own buttons (Save, Cancel, ...)
+        qt = QTranslator(app)
+        if qt.load(f"qtbase_{'pt_BR' if LANG == 'pt' else LANG}",
+                   QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+            app.installTranslator(qt)
     win = Window()
     win.show()
     sys.exit(app.exec())

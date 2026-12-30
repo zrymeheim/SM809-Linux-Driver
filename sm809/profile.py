@@ -18,7 +18,9 @@ CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / 
 PROFILE_DIR = CONFIG_DIR / "profiles"
 ACTIVE_FILE = CONFIG_DIR / "active"
 SETTINGS_FILE = CONFIG_DIR / "settings.toml"
-DEFAULT_SETTINGS = {"chord": False, "cycle": []}
+# overwrite_ok: the user knows the first write replaces what the mouse has stored
+# (the mouse can't be read back, so there is nothing to restore from).
+DEFAULT_SETTINGS = {"chord": False, "cycle": [], "overwrite_ok": False}
 
 SECTIONS = ("dpi", "performance", "power", "lighting", "buttons")
 
@@ -95,6 +97,8 @@ def load(name: str | None = None) -> dict:
 def save(name: str, prof: dict):
     path = profile_path(name)
     path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch(mode=0o600)
+    path.chmod(0o600)  # macros can hold typed text, passwords included
     path.write_text(dump(prof))
 
 
@@ -138,6 +142,10 @@ def button_packets(prof: dict, seq, wheel: bool = True, chord: bool = False) -> 
         if action.startswith("text:"):
             name = f"_text_{p.button_id(key)}"
             macros[name] = {"mode": "once", "steps": p.text_steps(action[5:])}
+            action = f"macro:{name}"
+        elif action.strip().lower().startswith("autoclick:"):
+            name = f"_autoclick_{p.button_id(key)}"
+            macros[name] = p.compile_autoclick(action)
             action = f"macro:{name}"
         buttons[key] = action
 

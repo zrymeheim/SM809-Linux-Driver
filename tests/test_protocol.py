@@ -82,7 +82,7 @@ class Buttons(unittest.TestCase):
 
     def test_chord_overrides_dpi_up(self):
         prof = profile.load(str(profile.resources.files("sm809").joinpath("default.toml")))
-        first, _ = profile.button_packets(prof, counter(), chord=True)
+        first = profile.button_packets(prof, counter(), chord=True)[0]
         self.assertEqual(first[10:13], bytes(p.CHORD_CODES[14]))  # slot 2 = middle
         self.assertEqual(first[13:16], bytes(p.CHORD_CODES[15]))  # slot 3 = DPI+
 
@@ -113,13 +113,16 @@ class Buttons(unittest.TestCase):
 
     def test_default_profile_matches_vendor_template(self):
         prof = profile.load(str(profile.resources.files("sm809").joinpath("default.toml")))
+        # One difference from the vendor: edge-front (slot 5) clicks through a macro.
+        self.assertEqual(profile.button_packets(prof, counter())[0][19:22], bytes([0x90, 0x21, 2]))
+        prof["buttons"]["edge-front"] = "fire:16:2"
         pkts = profile.button_packets(prof, counter())
         self.assertEqual(len(pkts), 2)  # no macros -> no erase
         self.assertEqual(pkts[0][4:7], bytes([0x10, 1, 0]))  # slot 0 = left button
 
     def test_sixteen_button_revision(self):
         prof = profile.load(str(profile.resources.files("sm809").joinpath("default.toml")))
-        _, second = profile.button_packets(prof, counter(), wheel=False)
+        second = profile.button_packets(prof, counter(), wheel=False)[1]
         self.assertEqual(second[25:31], bytes([0xFF] * 6))  # wheel slots untouched
         prof["buttons"]["wheel-up"] = "volume-up"
         with self.assertRaises(p.ProtocolError):
@@ -141,9 +144,24 @@ class Macros(unittest.TestCase):
             0x30, 20, 6, 0xB0, 20, 6,  # c down/up, 20 ms each
             0x01, 0x2C, 0,           # delay 300
             0xA0, 0, 1,              # ctrl up
-            0x10, 20, 1, 0x90, 20, 1,  # left click
+            0x10, 30, 1, 0x90, 30, 1,  # left click, slow enough for libinput
             0x40, 0, 0xFB,           # cursor left 5
         ])
+
+    def test_bad_numbers(self):
+        for bad in ("delay:-5", "delay:abc", "delay:", "tap:a@-5", "down:a@x", "move:left:-3"):
+            with self.assertRaises(p.ProtocolError, msg=bad):
+                p.macro_events([bad])
+
+    def test_fast_clicks(self):
+        fast = p.fast_clicks
+        self.assertTrue(fast(["down:mouse-left@10", "up:mouse-left@60"], False))
+        self.assertTrue(fast(["down:mouse-left@30", "up:mouse-left"], True))
+        self.assertFalse(fast(["down:mouse-left@30", "up:mouse-left"], False))  # nothing follows
+        self.assertFalse(fast(["down:mouse-left", "delay:40", "up:mouse-left", "delay:40"], True))
+        self.assertFalse(fast(["tap:mouse-left"], True))
+        self.assertFalse(fast(["down:mouse-left@30", "tap:a@5", "up:mouse-left@30"], True))
+        self.assertFalse(fast(["tap:a@5"], True))
 
     def test_packets(self):
         data = list(range(30))

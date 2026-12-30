@@ -81,9 +81,10 @@ BUTTON_PACKETS = [
     (0x12, [3, 4, 5, 6, 9, 7, 8, 17, 18]),
 ]
 
+# Button 10 ships as fire:16:2, whose clicks libinput merges into one (DEBOUNCE_SAFE).
 DEFAULT_BUTTONS = {
     1: "win+d", 2: "2", 3: "1", 4: "forward", 5: "4", 6: "3", 7: "6",
-    8: "5", 9: "back", 10: "fire:16:2", 11: "my-computer", 12: "left",
+    8: "5", 9: "back", 10: "autoclick:left:60:2", 11: "my-computer", 12: "left",
     13: "right", 14: "middle", 15: "dpi-up", 16: "dpi-down",
     17: "wheel-up", 18: "wheel-down",
 }
@@ -223,6 +224,56 @@ def action_code(action: str, button: int, macro_modes: dict[str, tuple] | None =
         count = {"once": 1, "repeat": repeat}.get(mode, 0)
         return [0x90, MACRO_MODES[mode] << 4 | (block[0] if block else macro_slot(button)), count]
     return key_combo(a)
+
+
+# "autoclick:BUTTON:MS:MODE" clicks repeatedly. MODE is "hold" (while held),
+# "toggle" (press to start, runs until another press) or a number of clicks.
+AUTOCLICK_BUTTONS = ("left", "right", "middle")
+AUTOCLICK_MIN, AUTOCLICK_MAX = 10, 5000  # ms between clicks
+# libinput treats presses and releases up to 25 ms apart as a worn, bouncing switch
+# and merges them, so each half of a click has to last longer than that.
+DEBOUNCE_SAFE = 30
+AUTOCLICK_LINUX_MIN = 2 * DEBOUNCE_SAFE
+
+
+def parse_autoclick(action: str) -> tuple[str, int, str]:
+    """Validate an autoclick (or fire) action and return (button, ms, mode)."""
+    a = action.strip().lower()
+    if a == "triple-fire":
+        a = "fire:50:3"
+    if m := re.fullmatch(r"fire:(\d+):(\d+)", a):
+        return "left", int(m.group(1)), "hold" if int(m.group(2)) == 0 else str(int(m.group(2)))
+    m = re.fullmatch(r"autoclick:(left|right|middle):(\d+):(hold|toggle|\d+)", a)
+    if not m:
+        raise ProtocolError("use autoclick:BUTTON:MS:MODE, e.g. autoclick:left:50:hold "
+                            "(BUTTON left/right/middle, MODE hold, toggle or a click count)")
+    button, ms, mode = m.group(1), int(m.group(2)), m.group(3)
+    if not AUTOCLICK_MIN <= ms <= AUTOCLICK_MAX:
+        raise ProtocolError(f"autoclick interval must be {AUTOCLICK_MIN}-{AUTOCLICK_MAX} ms")
+    if mode.isdigit():
+        mode = str(int(mode))
+        if not 1 <= int(mode) <= 255:
+            raise ProtocolError("autoclick count must be 1-255")
+    return button, ms, mode
+
+
+def compile_autoclick(action: str) -> dict:
+    """Turn an autoclick into a macro.
+
+    The firmware's own fire key is not used: its press/release timing can't be set,
+    and libinput merges its clicks at short intervals (seen with the factory 16 ms).
+    """
+    button, ms, mode = parse_autoclick(action)
+    down = ms // 2
+    if mode == "toggle":
+        # Stopped during a press, the firmware leaves the button down (seen on
+        # hardware), so keep presses as short as libinput allows.
+        down = min(down, DEBOUNCE_SAFE)
+    macro = {"mode": "repeat" if mode.isdigit() else mode,
+             "steps": [f"down:mouse-{button}@{down}", f"up:mouse-{button}@{ms - down}"]}
+    if mode.isdigit():
+        macro["repeat"] = int(mode)
+    return macro
 
 
 def macro_slot(button: int) -> int:
@@ -379,30 +430,61 @@ MACRO_CHUNK = 25
 MAX_MACRO_BYTES = 15 * MACRO_CHUNK  # packet count lives in a nibble
 
 
+def _number(text: str, step: str, top: int) -> int:
+    if not re.fullmatch(r"[0-9]+", text.strip()):
+        raise ProtocolError(f"bad number in macro step {step!r}")
+    return min(int(text), top)
+
+
+def fast_clicks(steps: list[str], loops: bool) -> bool:
+    """Whether a macro presses/releases a mouse button too fast for libinput."""
+    events = []  # (button value or None, ms until the next event)
+    data = macro_events(steps)
+    for i in range(0, len(data), 3):
+        head, low, val = data[i:i + 3]
+        kind = head & 0x70
+        events.append((val if kind == 0x10 else None, 0 if kind >= 0x40 else (head & 0x0F) << 8 | low))
+    for i, (button, _) in enumerate(events):
+        if button is None:
+            continue
+        after = events[i:] + (events[:i + 1] if loops else [])
+        elapsed = after[0][1]
+        for other, wait in after[1:]:
+            if other == button:
+                if elapsed < DEBOUNCE_SAFE:
+                    return True
+                break
+            elapsed += wait
+    return False
+
+
 def macro_events(events: list[str]) -> list[int]:
     """Encode macro steps into 3-byte firmware events.
 
     Steps: 'down:KEY', 'up:KEY', 'tap:KEY', 'delay:MS', 'move:left|right|up|down:N'.
     KEY may be a keyboard key, a modifier (ctrl/shift/alt/win) or a mouse
     button (mouse-left/right/middle/forward/back). Append '@MS' to down/up/tap
-    to wait after the event (default 20 ms for tap).
+    to wait after the event (default for tap: 20 ms, or 30 ms for mouse buttons).
     """
     out: list[int] = []
     for step in events:
         kind, _, rest = step.strip().lower().partition(":")
         if kind == "delay":
-            ms = min(int(rest), 4095)
+            ms = _number(rest, step, 4095)
             out += [ms >> 8 & 0x0F, ms & 0xFF, 0]
         elif kind == "move":
             direction, _, n = rest.partition(":")
-            n = int(n or 1)
+            n = _number(n or "1", step, 127)
             head = 0x40 if direction in ("left", "right") else 0x50
             if direction not in ("left", "right", "up", "down"):
                 raise ProtocolError(f"bad move direction in {step!r}")
             out += [head, 0, (-n if direction in ("left", "up") else n) & 0xFF]
         elif kind in ("down", "up", "tap"):
             key, _, wait = rest.partition("@")
-            wait = min(int(wait), 4095) if wait else (20 if kind == "tap" else 0)
+            if wait:
+                wait = _number(wait, step, 4095)
+            else:
+                wait = 0 if kind != "tap" else DEBOUNCE_SAFE if key in _MACRO_MOUSE else 20
             for up in ((False, True) if kind == "tap" else (kind == "up",)):
                 out += _key_event(key, up, wait)
         else:

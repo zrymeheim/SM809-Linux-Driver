@@ -21,7 +21,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import hidraw, profile
+from . import apply, hidraw, profile
 from . import protocol as p
 from .uinput import BTN_MIDDLE, VirtualMouse
 
@@ -41,7 +41,11 @@ def notify(msg: str):
 
 def command_line() -> list[str]:
     appimage = os.environ.get("APPIMAGE")
-    return [appimage] if appimage else [sys.executable, "-m", "sm809"]
+    if appimage:
+        return [appimage]
+    # Launchers don't start in the source folder, so say where the package is.
+    root = Path(__file__).resolve().parent.parent
+    return ["env", f"PYTHONPATH={root}", sys.executable, "-P", "-m", "sm809"]
 
 
 def install_autostart():
@@ -178,10 +182,8 @@ class Link:
         cur = profile.active_name()
         name = order[(order.index(cur) + 1) % len(order)] if cur in order else order[0]
         prof = profile.load(name)
-        for _, packets in profile.compile_sections(prof, self.dev.seq, self.sensor,
-                                                   wheel=self.wheel, chord=True):
-            for pkt in packets:
-                self.dev.command(pkt)
+        apply.send(self.dev, profile.compile_sections(prof, self.dev.seq, self.sensor, wheel=self.wheel,
+                                                      chord=True), skip_same_buttons=True)
         profile.set_active(name)
         self.stage = prof["dpi"]["current"] - 1
         log(f"profile → {name}")

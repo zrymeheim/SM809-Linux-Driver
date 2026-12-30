@@ -16,6 +16,11 @@ from . import protocol as p
 SEQ_FILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / f"sm809-seq-{os.getuid()}"
 
 
+# Extra seconds to let the mouse store a command. The ack comes back before it is
+# done, and anything sent too early can be lost without an error.
+SETTLE = {p.CMD_BUTTONS: 0.1, p.CMD_MACRO_ERASE: 0.4, p.CMD_MACRO_DATA: 0.12}
+
+
 def _ioc_rw(nr: int, size: int) -> int:
     # _IOC(_IOC_READ | _IOC_WRITE, 'H', nr, size)
     return (3 << 30) | (size << 16) | (ord("H") << 8) | nr
@@ -170,6 +175,7 @@ class Device:
                 last = e
                 continue
             if len(ack) > 1 and ack[1] == 1:
+                time.sleep(SETTLE.get(packet[0], 0.04))
                 return
             last = DeviceError(f"device did not ack (got {ack[:4].hex(' ')})")
         raise DeviceError(f"command {packet[0]:#04x} failed: {last}")

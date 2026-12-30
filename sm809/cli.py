@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 
-from . import hidraw, profile
+from . import apply, hidraw, profile
 from . import protocol as p
 
 
@@ -59,6 +59,22 @@ def sensor_of(dev) -> int:
     return st["sensor_type"] if st and st["sensor_type"] in p.SENSORS else 17
 
 
+def confirm_overwrite(args):
+    """Ask once before the first write: it replaces settings we can't read back."""
+    s = profile.settings()
+    if args.dry_run or s["overwrite_ok"]:
+        return
+    print("This replaces the settings stored on the mouse. They can't be read back or backed up:\n"
+          "every button you haven't set in the profile goes to its factory default, and\n"
+          "macros stored on the mouse may be erased.", file=sys.stderr)
+    if not sys.stdin.isatty():
+        sys.exit("Run it once in a terminal to confirm.")
+    if input("Continue? [y/N] ").strip().lower() not in ("y", "yes", "s", "sim"):
+        sys.exit("Nothing was changed.")
+    s["overwrite_ok"] = True
+    profile.save_settings(s)
+
+
 def push(dev, sections):
     for name, packets in sections:
         print(f"{name}:" if isinstance(dev, DryRun) else f"→ {name}", flush=True)
@@ -67,16 +83,29 @@ def push(dev, sections):
 
 
 def apply_profile(args, prof, only=None):
+    confirm_overwrite(args)
     dev = open_device(args)
     try:
         sensor = sensor_of(dev) if "dpi" in (only or profile.SECTIONS) else 17
         wheel = dev.pid not in p.NO_WHEEL_BINDING_PIDS
         chord = profile.settings()["chord"]
-        push(dev, profile.compile_sections(prof, dev.seq, sensor, only, wheel, chord))
+        def build(names):
+            return profile.compile_sections(prof, dev.seq, sensor, names, wheel, chord)
+        names = only or profile.SECTIONS
+        if args.dry_run:
+            push(dev, build(names))
+            return
+        build(names)  # report profile errors before sending anything
+        good, bad = apply.send_checked(dev, prof, build, names)
     finally:
         dev.close()
-    if not args.dry_run:
-        print(f"Applied to {dev.path}")
+    print(f"Sent to {dev.path}: {', '.join(names)}")
+    if good:
+        print(f"Confirmed by the mouse: {', '.join(good)}")
+    if "buttons" in names:
+        print("Buttons and macros can't be read back, so try them.")
+    if bad:
+        print(f"warning: not confirmed by the mouse: {', '.join(bad)}. Try again.", file=sys.stderr)
 
 
 def edit_and_apply(args, section, changes):
@@ -123,6 +152,19 @@ def cmd_apply(args):
     apply_profile(args, prof, only)
     if args.name and not args.dry_run and "/" not in args.name:
         profile.set_active(args.name)
+
+
+def cmd_import(args):
+    from . import psf
+    for path in args.files:
+        try:
+            name, warnings = psf.import_file(path)
+        except (OSError, ValueError) as e:
+            sys.exit(f"error: {path}: {e}")
+        for w in warnings:
+            print(f"warning: {w}", file=sys.stderr)
+        print(f"Imported as profile '{name}'. Nothing was sent to the mouse; "
+              f"apply it with: sm809 profile use {name}")
 
 
 def cmd_bind(args):
@@ -244,6 +286,8 @@ def cmd_reset(args):
     dev = open_device(args)
     try:
         push(dev, [("reset", [p.reset_packet(dev.seq)])])
+        if not args.dry_run:
+            apply.forget_buttons()
     finally:
         dev.close()
 
@@ -257,6 +301,8 @@ def cmd_raw(args):
         pkt = data.ljust(p.REPORT_LEN, b"\0")[:p.REPORT_LEN]
     try:
         push(dev, [("raw", [pkt])])
+        if not args.dry_run:
+            apply.forget_buttons()
     finally:
         dev.close()
 
@@ -278,6 +324,8 @@ Actions:
              consumer:0xNNNN (any HID consumer usage)
   Text       text:anything you want typed   (US layout)
   DPI        dpi-cycle dpi-up dpi-down dpi-lock:200 … dpi-lock:1200
+  Auto click autoclick:BUTTON:MS:MODE   (left/right/middle, 10-5000 ms, hold | toggle | click count)
+             e.g. autoclick:left:60:hold   autoclick:left:100:toggle
   Fire       triple-fire   fire:INTERVAL:COUNT (interval 5-255, count 0 = while held)
   Other      disable lighting-toggle macro:NAME raw:XX,YY,ZZ
 
@@ -318,6 +366,10 @@ def main(argv=None):
     s.add_argument("name", nargs="?")
     s.add_argument("--from", dest="source", help="copy from this profile (with new)")
     s.set_defaults(fn=cmd_profile)
+
+    s = sub.add_parser("import", help="import .psf profiles from the vendor's Windows app")
+    s.add_argument("files", nargs="+")
+    s.set_defaults(fn=cmd_import)
 
     def editing(s):
         s.add_argument("--profile", help="profile to edit (default: active)")
